@@ -2,7 +2,7 @@
 
 - 네이버 금융 차트 데이터에서 일별 종가를 가져옵니다.
 - 오늘 이전(=장이 끝나 확정된) 날짜의 종가만 CSV에 추가합니다.
-- 1주/2주/1개월/3개월 평균을 '거래일 기준' 또는 '달력 기준'으로 계산합니다.
+- 1주/2주/1개월/2개월/6개월 평균을 '거래일 기준' 또는 '달력 기준'으로 계산합니다.
 """
 from __future__ import annotations
 
@@ -24,7 +24,8 @@ WINDOWS = {
     "1주": (5, 7),
     "2주": (10, 14),
     "1개월": (20, 30),
-    "3개월": (60, 90),
+    "2개월": (40, 60),
+    "6개월": (120, 180),
 }
 
 
@@ -32,7 +33,7 @@ def today_kst() -> date:
     return datetime.now(KST).date()
 
 
-def fetch_daily_closes(ticker: str = TICKER, count: int = 150) -> pd.DataFrame:
+def fetch_daily_closes(ticker: str = TICKER, count: int = 200) -> pd.DataFrame:
     """종가 가져오기: 네이버 금융 우선, 실패하면 야후 파이낸스로 대체."""
     try:
         return fetch_from_naver(ticker, count)
@@ -56,7 +57,7 @@ def fetch_from_yahoo(ticker: str = TICKER) -> pd.DataFrame:
     })
 
 
-def fetch_from_naver(ticker: str = TICKER, count: int = 150) -> pd.DataFrame:
+def fetch_from_naver(ticker: str = TICKER, count: int = 200) -> pd.DataFrame:
     """네이버 금융에서 최근 count 거래일의 종가를 가져온다."""
     resp = requests.get(
         "https://fchart.stock.naver.com/sise.nhn",
@@ -93,8 +94,8 @@ def save_log(df: pd.DataFrame, path: Path = DATA_FILE) -> None:
 def update_log(path: Path = DATA_FILE, fetcher=fetch_daily_closes, today: date | None = None):
     """확정된 종가(오늘 이전 날짜) 중 아직 기록되지 않은 날짜를 추가한다.
 
-    처음 실행하면 최근 약 150거래일을 한꺼번에 채워 넣으므로
-    바로 3개월 평균까지 계산할 수 있다.
+    처음 실행하면 최근 약 200거래일을 한꺼번에 채워 넣으므로
+    바로 6개월 평균까지 계산할 수 있다.
     반환값: (전체 기록 DataFrame, 이번에 새로 추가된 행 DataFrame)
     """
     today = today or today_kst()
@@ -114,8 +115,8 @@ def update_log(path: Path = DATA_FILE, fetcher=fetch_daily_closes, today: date |
 def compute_averages(log: pd.DataFrame, basis: str = "거래일") -> pd.DataFrame:
     """최신 기록일 기준 기간별 평균 종가.
 
-    basis="거래일": 1주=5, 2주=10, 1개월=20, 3개월=60 거래일
-    basis="달력":   1주=7, 2주=14, 1개월=30, 3개월=90 일 안의 거래일
+    basis="거래일": 1주=5, 2주=10, 1개월=20, 2개월=40, 6개월=120 거래일
+    basis="달력":   1주=7, 2주=14, 1개월=30, 2개월=60, 6개월=180 일 안의 거래일
     """
     if log.empty:
         return pd.DataFrame()
@@ -142,7 +143,7 @@ def compute_averages(log: pd.DataFrame, basis: str = "거래일") -> pd.DataFram
 
 
 def moving_averages(log: pd.DataFrame) -> pd.DataFrame:
-    """차트용: 날짜별 종가와 5/10/20/60일 이동평균."""
+    """차트용: 날짜별 종가와 5/10/20/40/120일 이동평균."""
     df = log.sort_values("date").set_index("date")[["close"]].copy()
     for label, (n, _) in WINDOWS.items():
         df[f"{label} 평균"] = df["close"].rolling(n).mean()
