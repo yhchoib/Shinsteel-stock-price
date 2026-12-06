@@ -11,7 +11,7 @@ import streamlit as st
 
 from close_tracker import (
     CB_PRICE, DATA_FILE, EQUITY_BY_QUARTER, NAME, SHARES, TICKER,
-    basis_daily, bps_info, load_log, today_kst, update_log,
+    basis_daily, bps_info, get_krx_key, load_log, today_kst, update_log,
 )
 
 st.set_page_config(page_title=f"{NAME} ({TICKER})", page_icon="📈", layout="wide")
@@ -21,10 +21,10 @@ st.title(f"📈 {NAME} ({TICKER})")
 @st.cache_data(ttl=60 * 60, show_spinner="종가를 가져오는 중...")
 def auto_update(day_key: str):
     """앱을 열면 하루 한 번 자동으로 기록을 갱신 (day_key가 바뀌면 다시 실행)."""
-    log, new_rows = update_log()
+    log, new_rows, n_fixed, note = update_log()
     if new_rows.empty:
-        return 0, None, None
-    return len(new_rows), str(new_rows["date"].min()), str(new_rows["date"].max())
+        return 0, None, None, n_fixed, note
+    return len(new_rows), str(new_rows["date"].min()), str(new_rows["date"].max()), n_fixed, note
 
 
 # ── 사이드바 ──────────────────────────────────────────
@@ -33,13 +33,18 @@ with st.sidebar:
     if st.button("🔄 지금 업데이트", width="stretch"):
         auto_update.clear()
     st.caption(f"기록 파일: `{DATA_FILE.name}`")
+    st.caption("데이터 출처: " + ("KRX OPEN API" if get_krx_key() else "야후 파이낸스 (KRX 인증키 미설정)"))
 
 # ── 기록 갱신 ─────────────────────────────────────────
 try:
     # 거래량이 빈 기록이 있으면 저장된 결과를 쓰지 않고 바로 다시 받아와 채움
     if load_log()["volume"].isna().any():
         auto_update.clear()
-    added, d_from, d_to = auto_update(str(today_kst()))
+    added, d_from, d_to, n_fixed, note = auto_update(str(today_kst()))
+    if note:
+        st.warning(note)
+    if n_fixed:
+        st.info(f"기존 기록 {n_fixed}건의 종가·거래량을 더 정확한 값으로 고쳤습니다.")
     if added == 1:
         st.success(f"{d_to} 종가를 기록에 추가했습니다.")
     elif added:

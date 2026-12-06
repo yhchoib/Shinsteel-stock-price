@@ -1,6 +1,8 @@
 """신스틸(162300) 종가 기록 + 기간별 평균 계산 핵심 로직.
 
-- 네이버 금융 차트 데이터에서 일별 종가를 가져옵니다.
+- KRX OPEN API(인증키가 있을 때) 또는 야후 파이낸스(162300.KQ)에서 정규장 공식 종가를 가져옵니다.
+  (네이버 시세는 2026-09-14 KRX 애프터마켓 도입 이후 오후 8시 마지막 체결가를 보여줘서
+   공식 종가와 다를 수 있으므로 쓰지 않습니다.)
 - 오늘 이전(=장이 끝나 확정된) 날짜의 종가만 CSV에 추가합니다.
 - 1주/2주/1개월/2개월/6개월 평균을 '거래일 기준' 또는 '달력 기준'으로 계산합니다.
 """
@@ -34,14 +36,11 @@ def today_kst() -> date:
 
 
 def fetch_daily_closes(ticker: str = TICKER, count: int = 200) -> pd.DataFrame:
-    """종가 가져오기: 네이버 금융 우선, 실패하면 야후 파이낸스로 대체."""
-    try:
-        return fetch_from_naver(ticker, count)
-    except Exception as naver_err:
-        try:
-            return fetch_from_yahoo(ticker)
-        except Exception as yahoo_err:
-            raise RuntimeError(f"네이버: {naver_err} / 야후: {yahoo_err}") from yahoo_err
+    """종가 가져오기: 야후 파이낸스 = KRX 정규장(15:30) 공식 종가.
+
+    네이버는 애프터마켓(16~20시) 마지막 체결가를 종가 자리에 보여주므로 대체 출처로도 쓰지 않는다.
+    """
+    return fetch_from_yahoo(ticker)
 
 
 def fetch_from_yahoo(ticker: str = TICKER) -> pd.DataFrame:
@@ -59,7 +58,7 @@ def fetch_from_yahoo(ticker: str = TICKER) -> pd.DataFrame:
 
 
 def fetch_from_naver(ticker: str = TICKER, count: int = 200) -> pd.DataFrame:
-    """네이버 금융에서 최근 count 거래일의 종가·거래량을 가져온다."""
+    """(사용 안 함) 네이버 차트 데이터. 2026-09-14 이후 '종가'가 애프터마켓 마지막 체결가라 공식 종가와 다름."""
     resp = requests.get(
         "https://fchart.stock.naver.com/sise.nhn",
         params={"symbol": ticker, "timeframe": "day", "count": count, "requestType": 0},
@@ -85,11 +84,14 @@ def fetch_from_naver(ticker: str = TICKER, count: int = 200) -> pd.DataFrame:
 
 def load_log(path: Path = DATA_FILE) -> pd.DataFrame:
     if not path.exists():
-        return pd.DataFrame(columns=["date", "close", "volume", "recorded_at"])
+        return pd.DataFrame(columns=["date", "close", "volume", "recorded_at", "source"]).astype({"source": str})
     df = pd.read_csv(path, dtype={"close": "int64"})
     df["date"] = pd.to_datetime(df["date"]).dt.date
     if "volume" not in df.columns:  # 거래량 추가 전에 만든 기록 파일
         df["volume"] = pd.NA
+    if "source" not in df.columns:  # 출처 기록 전에 만든 기록 파일
+        df["source"] = ""
+    df["source"] = df["source"].fillna("").astype(str)
     df["volume"] = df["volume"].astype("Int64")
     return df.sort_values("date").reset_index(drop=True)
 
@@ -99,33 +101,121 @@ def save_log(df: pd.DataFrame, path: Path = DATA_FILE) -> None:
     df.sort_values("date").to_csv(path, index=False, encoding="utf-8-sig")
 
 
-def update_log(path: Path = DATA_FILE, fetcher=fetch_daily_closes, today: date | None = None):
-    """확정된 종가(오늘 이전 날짜) 중 아직 기록되지 않은 날짜를 추가한다.
+KRX_DAILY_URL = "http://data-dbg.krx.co.kr/svc/apis/sto/ksq_bydd_trd"   # KRX OPEN API: 코스닥 일별매매정보
 
-    처음 실행하면 최근 약 200거래일을 한꺼번에 채워 넣으므로
-    바로 6개월 평균까지 계산할 수 있다.
-    반환값: (전체 기록 DataFrame, 이번에 새로 추가된 행 DataFrame)
+
+def get_krx_key() -> str | None:
+    """KRX OPEN API 인증키: 환경변수 KRX_API_KEY 또는 Streamlit Secrets (코드·GitHub에는 저장하지 않음)."""
+    import os
+    key = os.environ.get("KRX_API_KEY")
+    if key:
+        return key.strip()
+    try:
+        import streamlit as st
+        key = st.secrets.get("KRX_API_KEY")
+        return key.strip() if key else None
+    except Exception:
+        return None
+
+
+def fetch_from_krx(key: str, dates, ticker: str = TICKER) -> pd.DataFrame:
+    """KRX OPEN API에서 날짜별 공식 종가·거래량. 하루에 한 번 호출(전종목) 후 이 종목만 골라낸다.
+
+    휴장일이나 아직 공시 전인 날짜는 빈 결과라 건너뛴다.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    session = requests.Session()
+    session.headers.update({"AUTH_KEY": key})
+
+    def one(d):
+        r = session.get(KRX_DAILY_URL, params={"basDd": d.strftime("%Y%m%d")}, timeout=15)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code} {r.text[:120]}")
+        rows = r.json().get("OutBlock_1") or []
+        for x in rows:
+            code = str(x.get("ISU_CD", ""))
+            # ISU_CD가 단축코드(162300)·A162300·표준코드(KR7162300004) 어느 형식이어도 찾도록
+            if code.lstrip("A") == ticker or code[3:9] == ticker or x.get("ISU_SRT_CD") == ticker:
+                num = lambda v: int(float(str(v).replace(",", "")))
+                return {"date": d, "close": num(x["TDD_CLSPRC"]), "volume": num(x["ACC_TRDVOL"]),
+                        "list_shares": num(x["LIST_SHRS"]) if x.get("LIST_SHRS") else None}
+        return None
+
+    out, errors = [], []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(one, d) for d in dates]
+        for f in futs:
+            try:
+                res = f.result()
+                if res:
+                    out.append(res)
+            except Exception as e:
+                errors.append(str(e))
+    if errors and not out:
+        raise RuntimeError(errors[0])
+    return pd.DataFrame(out, columns=["date", "close", "volume", "list_shares"])
+
+
+def _krx_dates_needed(log: pd.DataFrame, today: date, days_back: int = 300):
+    """KRX에서 받아올 날짜: 최근 약 200거래일 중 아직 KRX 값으로 기록되지 않은 평일."""
+    done = set(log.loc[log["source"] == "KRX", "date"])
+    cal = pd.bdate_range(today - timedelta(days=days_back), today - timedelta(days=1)).date
+    return [d for d in cal if d not in done]
+
+
+def update_log(path: Path = DATA_FILE, fetcher=None, today: date | None = None):
+    """확정된 종가(오늘 이전 날짜)를 기록에 반영한다.
+
+    출처 우선순위: KRX OPEN API(인증키가 있을 때) → 야후 파이낸스.
+    - 처음 실행하면 최근 약 200거래일을 한꺼번에 채운다.
+    - 이미 기록된 날짜라도 더 정확한 값(KRX 공식 값 등)이 오면 고친다. KRX 값은 야후 값으로 덮어쓰지 않는다.
+    반환값: (전체 기록, 새로 추가된 행, 고친 기존 행 수, 안내 문구 또는 None)
     """
     today = today or today_kst()
     log = load_log(path)
-    fetched = fetcher()
+    note = None
+    if fetcher is not None:                      # 테스트용
+        fetched, source = fetcher(), "TEST"
+    else:
+        fetched, source = None, None
+        key = get_krx_key()
+        if key:
+            try:
+                fetched, source = fetch_from_krx(key, _krx_dates_needed(log, today)), "KRX"
+            except Exception as e:
+                note = f"KRX OPEN API에 연결하지 못해 야후 값으로 표시합니다. ({e})"
+        if fetched is None:
+            fetched, source = fetch_from_yahoo(), "Yahoo"
     fetched = fetched[fetched["date"] < today]  # 당일 장중 가격은 제외
 
-    # 예전 기록에 거래량이 비어 있으면 받아온 데이터로 채움
+    # 이미 기록된 날짜: 값이 다르면 교체 (단, KRX 공식 값은 다른 출처로 덮어쓰지 않음)
+    close_map = dict(zip(fetched["date"], fetched["close"]))
     vol_map = dict(zip(fetched["date"], fetched["volume"]))
-    missing = log["volume"].isna() & log["date"].isin(vol_map.keys())
-    if missing.any():
-        log.loc[missing, "volume"] = log.loc[missing, "date"].map(vol_map).astype("Int64")
+    overlap = log["date"].isin(close_map.keys())
+    if source != "KRX":
+        overlap &= log["source"] != "KRX"
+    new_close = log.loc[overlap, "date"].map(close_map)
+    new_vol = log.loc[overlap, "date"].map(vol_map)
+    changed = (log.loc[overlap, "close"] != new_close) | (
+        log.loc[overlap, "volume"].astype("Float64") != new_vol.astype("Float64")).fillna(True)
+    fixed_idx = changed[changed].index
+    if len(fixed_idx):
+        log.loc[fixed_idx, "close"] = new_close[fixed_idx].astype("int64")
+        log.loc[fixed_idx, "volume"] = new_vol[fixed_idx].astype("Int64")
+    relabel = overlap & (log["source"] != source)   # 값은 같아도 출처 표시는 갱신
+    log.loc[relabel, "source"] = source
 
     known = set(log["date"])
-    new_rows = fetched[~fetched["date"].isin(known)].copy()
+    new_rows = fetched[~fetched["date"].isin(known)][["date", "close", "volume"]].copy()
     if not new_rows.empty:
         new_rows["recorded_at"] = datetime.now(KST).strftime("%Y-%m-%d %H:%M")
+        new_rows["source"] = source
         log = pd.concat([log, new_rows], ignore_index=True)
-    if missing.any() or not new_rows.empty:
+    if len(fixed_idx) or relabel.any() or not new_rows.empty:
         log["volume"] = log["volume"].astype("Int64")
         save_log(log, path)
-    return log.sort_values("date").reset_index(drop=True), new_rows
+    return log.sort_values("date").reset_index(drop=True), new_rows, len(fixed_idx), note
 
 
 def compute_averages(log: pd.DataFrame, basis: str = "거래일") -> pd.DataFrame:

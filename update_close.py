@@ -5,7 +5,9 @@
 from close_tracker import NAME, compute_averages, update_log
 
 if __name__ == "__main__":
-    log, new_rows = update_log()
-    print(f"[{NAME}] 새로 기록 {len(new_rows)}건 / 전체 {len(log)}건")
+    log, new_rows, n_fixed, note = update_log()
+    if note:
+        print(note)
+    print(f"[{NAME}] 새로 기록 {len(new_rows)}건 / 고친 기록 {n_fixed}건 / 전체 {len(log)}건")
     if not log.empty:
         print(compute_averages(log, "거래일").to_string(index=False))
