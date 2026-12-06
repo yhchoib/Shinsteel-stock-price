@@ -76,7 +76,6 @@ for col, (_, r) in zip(cols, avg.iterrows()):
         delta_color="off",
     )
 st.subheader("기간별 거래량 가중평균 종가")
-st.caption("거래량 가중평균 = Σ(종가×거래량) ÷ Σ거래량 · 거래가 많았던 날의 종가에 더 큰 비중을 둡니다.")
 cols = st.columns(len(avg))
 for col, (_, r) in zip(cols, avg.iterrows()):
     vwap = r["거래량 가중평균"]
