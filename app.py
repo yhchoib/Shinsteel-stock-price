@@ -65,7 +65,7 @@ for col, (_, r) in zip(cols, avg.iterrows()):
     col.metric(
         f"{r['기간']} 평균",
         f"{r['평균 종가']:,.0f}원",
-        f"현재가 대비 {diff_pct:+.1f}%",
+        f"평균 대비 현재가 {diff_pct:+.1f}%",
         delta_color="off",
     )
 st.dataframe(
