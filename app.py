@@ -72,30 +72,49 @@ for col, (_, r) in zip(cols, avg.iterrows()):
         f"평균 대비 현재가 {diff_pct:+.1f}%",
         delta_color="off",
     )
+st.subheader("기간별 거래량 가중평균 종가")
+st.caption("거래량 가중평균 = Σ(종가×거래량) ÷ Σ거래량 · 거래가 많았던 날의 종가에 더 큰 비중을 둡니다.")
+cols = st.columns(len(avg))
+for col, (_, r) in zip(cols, avg.iterrows()):
+    vwap = r["거래량 가중평균"]
+    if pd.isna(vwap):
+        col.metric(f"{r['기간']} 가중평균", "-")
+        continue
+    diff_pct = (last["close"] / vwap - 1) * 100
+    col.metric(
+        f"{r['기간']} 가중평균",
+        f"{vwap:,.0f}원",
+        f"평균 대비 현재가 {diff_pct:+.1f}%",
+        delta_color="off",
+    )
 st.dataframe(
-    avg.style.format({"평균 종가": "{:,.1f}"}),
+    avg.style.format({"평균 종가": "{:,.1f}", "거래량 가중평균": "{:,.1f}", "평균 거래량": "{:,.0f}"}),
     hide_index=True, width="stretch",
 )
 
 # ── 차트 ─────────────────────────────────────────────
 st.subheader("종가 추이와 이동평균 (거래일 기준)")
 st.line_chart(moving_averages(log))
+st.subheader("일별 거래량")
+st.bar_chart(log.set_index("date")["volume"].astype("float64").rename("거래량"))
 
 # ── 기록 원본 ─────────────────────────────────────────
 st.subheader("일별 종가 기록")
 view = log.sort_values("date", ascending=False).rename(
-    columns={"date": "날짜", "close": "종가", "recorded_at": "기록 시각"}
+    columns={"date": "날짜", "close": "종가", "volume": "거래량", "recorded_at": "기록 시각"}
+)[["날짜", "종가", "거래량", "기록 시각"]]
+st.dataframe(
+    view.style.format({"종가": "{:,}", "거래량": "{:,}"}, na_rep="-"),
+    hide_index=True, width="stretch",
 )
-st.dataframe(view.style.format({"종가": "{:,}"}), hide_index=True, width="stretch")
 def build_excel(log, basis: str) -> bytes:
-    """엑셀 한 시트: 왼쪽 A~B열에 일자별 종가(최신일이 위), 오른쪽에 기간별 평균표.
+    """엑셀 한 시트: 왼쪽 A~C열에 일자별 종가·거래량(최신일이 위), 오른쪽에 기간별 평균표.
 
-    평균은 =AVERAGE(B4:B8) 같은 수식으로 넣어서, 셀을 누르면
-    어느 날짜 구간을 집계했는지 엑셀에서 바로 확인할 수 있다.
+    평균은 =AVERAGE(B4:B8), =SUMPRODUCT(...)/SUM(...) 같은 수식으로 넣어서,
+    셀을 누르면 어느 날짜 구간을 집계했는지 엑셀에서 바로 확인할 수 있다.
     """
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.utils import get_column_letter
 
     daily = log.sort_values("date", ascending=False).reset_index(drop=True)
     avg_tbl = compute_averages(log, basis)
@@ -109,7 +128,7 @@ def build_excel(log, basis: str) -> bytes:
     red = PatternFill("solid", fgColor="A00000")
     thin = Side(style="thin", color="808080")
     box = Border(left=thin, right=thin, top=thin, bottom=thin)
-    center = Alignment(horizontal="center", vertical="center")
+    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
     # ── 1행: 제목 띠 ──
     for col in range(1, 35):  # A~AH
@@ -118,8 +137,8 @@ def build_excel(log, basis: str) -> bytes:
     ws["A1"].font = Font(name=FONT, bold=True, size=12, color="FFFFFF")
     ws.row_dimensions[1].height = 20
 
-    # ── 왼쪽: 일자별 종가 (3행 머리글, 4행부터 데이터) ──
-    for col, title in ((1, "날짜"), (2, "종가")):
+    # ── 왼쪽: 일자별 종가·거래량 (3행 머리글, 4행부터 데이터) ──
+    for col, title in ((1, "날짜"), (2, "종가"), (3, "거래량")):
         c = ws.cell(3, col, title)
         c.font, c.fill = white_bold, navy
     first = 4
@@ -129,34 +148,43 @@ def build_excel(log, basis: str) -> bytes:
         c.number_format, c.font = "yyyy-mm-dd", Font(name=FONT)
         c = ws.cell(row, 2, int(r["close"]))
         c.number_format, c.font = "#,##0", Font(name=FONT)
+        vol = None if pd.isna(r["volume"]) else int(r["volume"])
+        c = ws.cell(row, 3, vol)
+        c.number_format, c.font = "#,##0", Font(name=FONT)
 
-    # ── 오른쪽: 기간별 평균표 (D3 제목, D4 머리글, D5부터) ──
-    ws["D3"] = f"{NAME} ({TICKER}) 기간별 평균"
-    ws["D3"].font = Font(name=FONT, bold=True, size=12)
-    for j, h in enumerate(["기간", "평균 종가", "포함 거래일", "시작일", "종료일"]):
-        c = ws.cell(4, 4 + j, h)
+    # ── 오른쪽: 기간별 평균표 (E3 제목, E4 머리글, E5부터) ──
+    left = 5  # E열
+    ws.cell(3, left, f"{NAME} ({TICKER}) 기간별 평균").font = Font(name=FONT, bold=True, size=12)
+    headers = ["기간", "평균 종가", "거래량\n가중평균", "평균 거래량", "포함 거래일", "시작일", "종료일"]
+    for j, h in enumerate(headers):
+        c = ws.cell(4, left + j, h)
         c.font, c.fill, c.border, c.alignment = white_bold, navy, box, center
+    ws.row_dimensions[4].height = 30
 
     for k, r in avg_tbl.reset_index(drop=True).iterrows():
         row = 5 + k
         last_row = first - 1 + int(r["포함 거래일"])  # 최신일(4행)부터 n개 행
-        rng = f"B{first}:B{last_row}"
+        p, v = f"B{first}:B{last_row}", f"C{first}:C{last_row}"
         cells = [
             (r["기간"], None),
-            (f"=AVERAGE({rng})", "#,##0.0"),
-            (f"=COUNT({rng})", "0"),
+            (f"=AVERAGE({p})", "#,##0.0"),
+            (f"=SUMPRODUCT({p},{v})/SUM({v})", "#,##0.0"),
+            (f"=AVERAGE({v})", "#,##0"),
+            (f"=COUNT({p})", "0"),
             (f"=A{last_row}", "yyyy-mm-dd"),
             (f"=A{first}", "yyyy-mm-dd"),
         ]
-        for j, (v, fmt) in enumerate(cells):
-            c = ws.cell(row, 4 + j, v)
+        for j, (val, fmt) in enumerate(cells):
+            c = ws.cell(row, left + j, val)
             c.border, c.font = box, Font(name=FONT)
             if fmt:
                 c.number_format = fmt
         if r["데이터 충분"] != "O":
-            ws.cell(row, 9, "※ 데이터 부족").font = Font(name=FONT, color="C00000")
+            ws.cell(row, left + len(cells), "※ 데이터 부족").font = Font(name=FONT, color="C00000")
 
-    widths = {"A": 13, "B": 10, "C": 2, "D": 9, "E": 11, "F": 10, "G": 11, "H": 11}
+    ws.cell(11, left, "※ 거래량 가중평균 = Σ(종가×거래량) ÷ Σ거래량").font = Font(name=FONT, size=9, color="595959")
+
+    widths = {"A": 13, "B": 10, "C": 13, "D": 2, "E": 9, "F": 11, "G": 11, "H": 12, "I": 10, "J": 11, "K": 11}
     for col, w in widths.items():
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "A4"
