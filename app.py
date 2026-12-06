@@ -86,11 +86,12 @@ st.dataframe(view.style.format({"종가": "{:,}"}), hide_index=True, width="stre
 def build_excel(log, basis: str) -> bytes:
     """엑셀 한 시트: 왼쪽 A~B열에 일자별 종가(최신일이 위), 오른쪽에 기간별 평균표.
 
-    평균은 =AVERAGE(B2:B6) 같은 수식으로 넣어서, 셀을 누르면
+    평균은 =AVERAGE(B4:B8) 같은 수식으로 넣어서, 셀을 누르면
     어느 날짜 구간을 집계했는지 엑셀에서 바로 확인할 수 있다.
     """
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
 
     daily = log.sort_values("date", ascending=False).reset_index(drop=True)
     avg_tbl = compute_averages(log, basis)
@@ -98,52 +99,63 @@ def build_excel(log, basis: str) -> bytes:
     wb = Workbook()
     ws = wb.active
     ws.title = "종가_평균"
-    bold = Font(bold=True)
-    fill = PatternFill("solid", fgColor="DDE5F0")
-    thin = Side(style="thin", color="B0B7C3")
+    FONT = "맑은 고딕"
+    white_bold = Font(name=FONT, bold=True, color="FFFFFF")
+    navy = PatternFill("solid", fgColor="1F3864")
+    red = PatternFill("solid", fgColor="A00000")
+    thin = Side(style="thin", color="808080")
     box = Border(left=thin, right=thin, top=thin, bottom=thin)
+    center = Alignment(horizontal="center", vertical="center")
 
-    # ── 왼쪽: 일자별 종가 (A=날짜, B=종가) ──
-    for col, title in (("A", "날짜"), ("B", "종가")):
-        ws[f"{col}1"] = title
-        ws[f"{col}1"].font, ws[f"{col}1"].fill = bold, fill
+    # ── 1행: 제목 띠 ──
+    for col in range(1, 35):  # A~AH
+        ws.cell(1, col).fill = red
+    ws["A1"] = f"{NAME} ({TICKER}) 주가 분석"
+    ws["A1"].font = Font(name=FONT, bold=True, size=12, color="FFFFFF")
+    ws.row_dimensions[1].height = 20
+
+    # ── 왼쪽: 일자별 종가 (3행 머리글, 4행부터 데이터) ──
+    for col, title in ((1, "날짜"), (2, "종가")):
+        c = ws.cell(3, col, title)
+        c.font, c.fill = white_bold, navy
+    first = 4
     for i, r in daily.iterrows():
-        row = i + 2
-        ws.cell(row, 1, pd.Timestamp(r["date"]).to_pydatetime()).number_format = "yyyy-mm-dd"
-        ws.cell(row, 2, int(r["close"])).number_format = "#,##0"
+        row = first + i
+        c = ws.cell(row, 1, pd.Timestamp(r["date"]).to_pydatetime())
+        c.number_format, c.font = "yyyy-mm-dd", Font(name=FONT)
+        c = ws.cell(row, 2, int(r["close"]))
+        c.number_format, c.font = "#,##0", Font(name=FONT)
 
-    # ── 오른쪽: 기간별 평균표 (D~H열) ──
-    ws["D1"] = f"{NAME} ({TICKER}) 기간별 평균 종가"
-    ws["D1"].font = Font(bold=True, size=13)
-    ws["D2"] = f"기준일 {daily['date'].iloc[0]} · {basis} 기준 · 평균 셀을 누르면 집계 구간이 보입니다"
-    headers = ["기간", "평균 종가", "포함 거래일", "시작일", "종료일"]
-    for j, h in enumerate(headers):
+    # ── 오른쪽: 기간별 평균표 (D3 제목, D4 머리글, D5부터) ──
+    ws["D3"] = f"{NAME} ({TICKER}) 기간별 평균"
+    ws["D3"].font = Font(name=FONT, bold=True, size=12)
+    for j, h in enumerate(["기간", "평균 종가", "포함 거래일", "시작일", "종료일"]):
         c = ws.cell(4, 4 + j, h)
-        c.font, c.fill, c.border = bold, fill, box
-        c.alignment = Alignment(horizontal="center")
+        c.font, c.fill, c.border, c.alignment = white_bold, navy, box, center
 
     for k, r in avg_tbl.reset_index(drop=True).iterrows():
         row = 5 + k
-        last_row = 1 + int(r["포함 거래일"])  # 최신일(2행)부터 n개 행
-        rng = f"B2:B{last_row}"
+        last_row = first - 1 + int(r["포함 거래일"])  # 최신일(4행)부터 n개 행
+        rng = f"B{first}:B{last_row}"
         cells = [
             (r["기간"], None),
             (f"=AVERAGE({rng})", "#,##0.0"),
             (f"=COUNT({rng})", "0"),
             (f"=A{last_row}", "yyyy-mm-dd"),
-            ("=A2", "yyyy-mm-dd"),
+            (f"=A{first}", "yyyy-mm-dd"),
         ]
         for j, (v, fmt) in enumerate(cells):
             c = ws.cell(row, 4 + j, v)
-            c.border = box
+            c.border, c.font = box, Font(name=FONT)
             if fmt:
                 c.number_format = fmt
         if r["데이터 충분"] != "O":
-            ws.cell(row, 9, "※ 데이터 부족").font = Font(color="C00000")
+            ws.cell(row, 9, "※ 데이터 부족").font = Font(name=FONT, color="C00000")
 
-    for col, w in {"A": 12, "B": 10, "C": 3, "D": 10, "E": 12, "F": 11, "G": 12, "H": 12}.items():
+    widths = {"A": 13, "B": 10, "C": 2, "D": 9, "E": 11, "F": 10, "G": 11, "H": 11}
+    for col, w in widths.items():
         ws.column_dimensions[col].width = w
-    ws.freeze_panes = "A2"
+    ws.freeze_panes = "A4"
 
     buf = io.BytesIO()
     wb.save(buf)
