@@ -1,0 +1,4 @@
+streamlit>=1.46
+pandas>=2.0
+requests>=2.28
+yfinance>=0.2.40
