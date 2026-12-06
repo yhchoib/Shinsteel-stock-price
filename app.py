@@ -1,14 +1,17 @@
-"""신스틸 종가 기록·평균 대시보드 (Streamlit)
+"""신스틸 주가 대시보드 (Streamlit)
 
 실행:  streamlit run app.py
 """
 import io
+from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
 from close_tracker import (
-    DATA_FILE, NAME, TICKER, compute_averages, load_log, moving_averages, today_kst, update_log,
+    CB_PRICE, DATA_FILE, EQUITY_BY_QUARTER, NAME, SHARES, TICKER,
+    basis_daily, bps_info, load_log, today_kst, update_log,
 )
 
 st.set_page_config(page_title=f"{NAME} ({TICKER})", page_icon="📈", layout="wide")
@@ -27,12 +30,6 @@ def auto_update(day_key: str):
 # ── 사이드바 ──────────────────────────────────────────
 with st.sidebar:
     st.header("설정")
-    basis = st.radio(
-        "평균 계산 기준",
-        ["거래일", "달력"],
-        help="거래일: 1주=5, 2주=10, 1개월=20, 2개월=40, 6개월=120 거래일\n\n"
-             "달력: 1주=7일, 2주=14일, 1개월=30일, 2개월=60일, 6개월=180일 안의 거래일",
-    )
     if st.button("🔄 지금 업데이트", width="stretch"):
         auto_update.clear()
     st.caption(f"기록 파일: `{DATA_FILE.name}`")
@@ -57,157 +54,211 @@ if log.empty:
 
 last = log.iloc[-1]
 prev = log.iloc[-2] if len(log) > 1 else last
-st.metric(
-    f"최근 종가 ({last['date']})",
-    f"{last['close']:,}원",
-    f"{last['close'] - prev['close']:+,}원",
-)
+bd = basis_daily(log)            # 일자별 기준시가 산정표 (최신일이 위)
+t0 = bd.iloc[0]
+t1 = bd.iloc[1] if len(bd) > 1 else t0
+prev_q, last_q = bps_info()
 
-# ── 기간별 평균 ───────────────────────────────────────
-st.subheader(f"기간별 평균 종가 ({basis} 기준, {last['date']} 기준)")
-avg = compute_averages(log, basis)
-cols = st.columns(len(avg))
-for col, (_, r) in zip(cols, avg.iterrows()):
-    diff_pct = (last["close"] / r["평균 종가"] - 1) * 100
-    col.metric(
-        f"{r['기간']} 평균",
-        f"{r['평균 종가']:,.0f}원",
-        f"평균 대비 현재가 {diff_pct:+.1f}%",
-        delta_color="off",
-    )
-st.subheader("기간별 거래량 가중평균 종가")
-cols = st.columns(len(avg))
-for col, (_, r) in zip(cols, avg.iterrows()):
-    vwap = r["거래량 가중평균"]
-    if pd.isna(vwap):
-        col.metric(f"{r['기간']} 가중평균", "-")
-        continue
-    diff_pct = (last["close"] / vwap - 1) * 100
-    col.metric(
-        f"{r['기간']} 가중평균",
-        f"{vwap:,.0f}원",
-        f"평균 대비 현재가 {diff_pct:+.1f}%",
-        delta_color="off",
-    )
-st.dataframe(
-    avg.style.format({"평균 종가": "{:,.1f}", "거래량 가중평균": "{:,.1f}", "평균 거래량": "{:,.0f}"}),
-    hide_index=True, width="stretch",
-)
 
-# ── 차트 ─────────────────────────────────────────────
-st.subheader("종가 추이와 이동평균 (거래일 기준)")
-st.line_chart(moving_averages(log))
-st.subheader("일별 거래량")
-st.bar_chart(log.set_index("date")["volume"].astype("float64").rename("거래량"))
+def won(x, digits=0):
+    return "-" if pd.isna(x) else f"{x:,.{digits}f}원"
 
-# ── 기록 원본 ─────────────────────────────────────────
-st.subheader("일별 종가 기록")
-view = log.sort_values("date", ascending=False).rename(
-    columns={"date": "날짜", "close": "종가", "volume": "거래량", "recorded_at": "기록 시각"}
-)[["날짜", "종가", "거래량", "기록 시각"]]
-st.dataframe(
-    view.style.format({"종가": "{:,}", "거래량": "{:,}"}, na_rep="-"),
-    hide_index=True, width="stretch",
-)
-def build_excel(log, basis: str) -> bytes:
-    """엑셀 한 시트: 왼쪽 A~C열에 일자별 종가·거래량(최신일이 위), 오른쪽에 기간별 평균표.
 
-    평균은 =AVERAGE(B4:B8), =SUMPRODUCT(...)/SUM(...) 같은 수식으로 넣어서,
-    셀을 누르면 어느 날짜 구간을 집계했는지 엑셀에서 바로 확인할 수 있다.
+def eok(x, digits=0):
+    return "-" if pd.isna(x) else f"{x:,.{digits}f}억원"
+
+
+TEMPLATE = Path(__file__).with_name("basis_template.xlsx")
+
+
+def build_excel(log, basis: str = "") -> bytes:
+    """'기준시가 산정' 시트: 원래 쓰던 양식 그대로, 값은 네이버 종가·거래량.
+
+    모든 계산은 엑셀 수식으로 넣어서 셀을 누르면 집계 구간을 확인할 수 있다.
     """
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from copy import copy
+    from openpyxl import load_workbook
+    from openpyxl.formatting.rule import FormulaRule
+    from openpyxl.styles import PatternFill
 
-    daily = log.sort_values("date", ascending=False).reset_index(drop=True)
-    avg_tbl = compute_averages(log, basis)
-
-    wb = Workbook()
+    wb = load_workbook(TEMPLATE)
     ws = wb.active
-    ws.title = "종가_평균"
-    FONT = "맑은 고딕"
-    white_bold = Font(name=FONT, bold=True, color="FFFFFF")
-    navy = PatternFill("solid", fgColor="1F3864")
-    red = PatternFill("solid", fgColor="A00000")
-    thin = Side(style="thin", color="808080")
-    box = Border(left=thin, right=thin, top=thin, bottom=thin)
-    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    daily = log.sort_values("date", ascending=False).reset_index(drop=True)
+    n = len(daily)
+    first, last = 12, 12 + n - 1
 
-    # ── 1행: 제목 띠 ──
-    for col in range(1, 35):  # A~AH
-        ws.cell(1, col).fill = red
-    ws["A1"] = f"{NAME} ({TICKER}) 주가 분석"
-    ws["A1"].font = Font(name=FONT, bold=True, size=12, color="FFFFFF")
-    ws.row_dimensions[1].height = 20
+    # 자본총계: 직전 분기(J8) · 최근 분기(J9)
+    (q_prev, eq_prev, _), (q_last, eq_last, q_last_end) = EQUITY_BY_QUARTER[-2:]
+    ws["J8"], ws["K8"], ws["J9"], ws["K9"] = eq_prev, q_prev, eq_last, q_last
+    q_last_end = pd.Timestamp(q_last_end).date()
 
-    # ── 왼쪽: 일자별 종가·거래량 (3행 머리글, 4행부터 데이터) ──
-    for col, title in ((1, "날짜"), (2, "종가"), (3, "거래량")):
-        c = ws.cell(3, col, title)
-        c.font, c.fill = white_bold, navy
-    first = 4
+    style_first = {c: copy(ws.cell(12, c)._style) for c in range(2, 19)}
+    style_rest = {c: copy(ws.cell(13, c)._style) for c in range(2, 19)}
+
     for i, r in daily.iterrows():
         row = first + i
-        c = ws.cell(row, 1, pd.Timestamp(r["date"]).to_pydatetime())
-        c.number_format, c.font = "yyyy-mm-dd", Font(name=FONT)
-        c = ws.cell(row, 2, int(r["close"]))
-        c.number_format, c.font = "#,##0", Font(name=FONT)
+        styles = style_first if i == 0 else style_rest
+        for c, s in styles.items():
+            ws.cell(row, c)._style = copy(s)
+        ws.row_dimensions[row].height = ws.row_dimensions[12].height
+
+        has_next, has_22 = row < last, row + 21 <= last
         vol = None if pd.isna(r["volume"]) else int(r["volume"])
-        c = ws.cell(row, 3, vol)
-        c.number_format, c.font = "#,##0", Font(name=FONT)
+        ws.cell(row, 2, i + 1)                                   # B No.
+        ws.cell(row, 3, pd.Timestamp(r["date"]).to_pydatetime())  # C 일자
+        ws.cell(row, 4, int(r["close"]))                         # D 종가
+        ws.cell(row, 5, vol)                                     # E 거래량
+        if has_next:
+            ws.cell(row, 6, f"=(D{row}-D{row+1})/D{row+1}")      # F 등락률
+        ws.cell(row, 7, f"=D{row}*$J$4/$L$4")                    # G 종가 시총(억원)
+        if i > 0:
+            ws.cell(row, 8, f"=G{row-1}-G{row}")                 # H 증감
+            ws.cell(row, 9, f"=H{row}/G{row}")                   # I 증감률
+        if i == 0:
+            ws.cell(row, 11, "=E9")                              # K 기준시가(최근일)
+        elif has_22:
+            p5, v5 = f"D{row}:D{row+4}", f"E{row}:E{row+4}"
+            p22, v22 = f"D{row}:D{row+21}", f"E{row}:E{row+21}"
+            ws.cell(row, 11, f"=AVERAGE(D{row},SUMPRODUCT({p5},{v5})/SUM({v5}),"
+                             f"SUMPRODUCT({p22},{v22})/SUM({v22}))")
+        if i == 0 or has_22:
+            ws.cell(row, 10, f"=K{row}*$J$4/$L$4")               # J 기준시가 시총
+            if i > 0:
+                ws.cell(row, 12, f"=K{row-1}-K{row}")            # L 증감
+                ws.cell(row, 13, f"=L{row}/K{row}")              # M 증감률
+        bps = "$I$9" if r["date"] > q_last_end else "$I$8"
+        ws.cell(row, 14, f'=IF({bps}="","",D{row}/{bps})')      # N PBR (유통주식수 입력 시 계산)
+        ws.cell(row, 15, f"=(D{row}-$O$11)/$O$11")               # O CB 전환가 대비
+        ws.cell(row, 16, f"=$O$11+($O$11*O{row})=D{row}")        # P 검산
+        ws.cell(row, 17, f"=E{row}*D{row}/100000000")            # Q 거래대금(억원)
 
-    # ── 오른쪽: 기간별 평균표 (E3 제목, E4 머리글, E5부터) ──
-    left = 5  # E열
-    ws.cell(3, left, f"{NAME} ({TICKER}) 기간별 평균").font = Font(name=FONT, bold=True, size=12)
-    headers = ["기간", "평균 종가", "거래량\n가중평균", "평균 거래량", "포함 거래일", "시작일", "종료일"]
-    for j, h in enumerate(headers):
-        c = ws.cell(4, left + j, h)
-        c.font, c.fill, c.border, c.alignment = white_bold, navy, box, center
-    ws.row_dimensions[4].height = 30
+    # 기준시가 시총 최고(주황)·최저(하늘) 표시 — 원본과 같은 조건부 서식
+    k_last = max(first, last - 21)
+    jr = f"$J${first}:$J${k_last}"
+    hi = PatternFill(bgColor="FFFFC000", fill_type="solid")
+    lo = PatternFill(bgColor="FF00B0F0", fill_type="solid")
+    for rng in (f"G{first}:G{last}", f"J{first}:J{k_last}"):
+        ws.conditional_formatting.add(rng, FormulaRule(formula=[f"J{first}=MAX({jr})"], fill=hi))
+        ws.conditional_formatting.add(rng, FormulaRule(formula=[f"J{first}=MIN({jr})"], fill=lo))
 
-    for k, r in avg_tbl.reset_index(drop=True).iterrows():
-        row = 5 + k
-        last_row = first - 1 + int(r["포함 거래일"])  # 최신일(4행)부터 n개 행
-        p, v = f"B{first}:B{last_row}", f"C{first}:C{last_row}"
-        cells = [
-            (r["기간"], None),
-            (f"=AVERAGE({p})", "#,##0.0"),
-            (f"=SUMPRODUCT({p},{v})/SUM({v})", "#,##0.0"),
-            (f"=AVERAGE({v})", "#,##0"),
-            (f"=COUNT({p})", "0"),
-            (f"=A{last_row}", "yyyy-mm-dd"),
-            (f"=A{first}", "yyyy-mm-dd"),
-        ]
-        for j, (val, fmt) in enumerate(cells):
-            c = ws.cell(row, left + j, val)
-            c.border, c.font = box, Font(name=FONT)
-            if fmt:
-                c.number_format = fmt
-        if r["데이터 충분"] != "O":
-            ws.cell(row, left + len(cells), "※ 데이터 부족").font = Font(name=FONT, color="C00000")
+    # 원본과 같은 차트: KRX 종가(G열, 시가총액)와 종가(D열) 꺾은선, 범례·눈금선·세로축 숫자 없음
+    from openpyxl.chart import LineChart, Reference
+    from openpyxl.chart.axis import DateAxis
+    from openpyxl.chart.shapes import GraphicalProperties
+    from openpyxl.drawing.colors import ColorChoice, SchemeColor
+    from openpyxl.drawing.line import LineProperties
 
-    ws.cell(11, left, "※ 거래량 가중평균 = Σ(종가×거래량) ÷ Σ거래량").font = Font(name=FONT, size=9, color="595959")
-
-    widths = {"A": 13, "B": 10, "C": 13, "D": 2, "E": 9, "F": 11, "G": 11, "H": 12, "I": 10, "J": 11, "K": 11}
-    for col, w in widths.items():
-        ws.column_dimensions[col].width = w
-    ws.freeze_panes = "A4"
+    ch = LineChart()
+    ch.legend = None
+    ch.add_data(Reference(ws, min_col=7, min_row=first, max_row=last), titles_from_data=False)
+    ch.add_data(Reference(ws, min_col=4, min_row=first, max_row=last), titles_from_data=False)
+    ch.set_categories(Reference(ws, min_col=3, min_row=first, max_row=last))
+    for s_, accent in zip(ch.series, ("accent1", "accent2")):
+        s_.smooth = False
+        s_.marker.symbol = "none"
+        s_.graphicalProperties = GraphicalProperties(
+            ln=LineProperties(w=28575, solidFill=ColorChoice(schemeClr=SchemeColor(val=accent))))
+    ch.x_axis = DateAxis(crossAx=100)
+    ch.x_axis.number_format = "mm-dd-yy"
+    ch.x_axis.majorTimeUnit = "months"
+    ch.x_axis.majorUnit = 1                 # 날짜 눈금은 한 달 간격
+    ch.x_axis.delete = False
+    ch.x_axis.majorGridlines = None
+    ch.y_axis.crossAx = 500
+    ch.y_axis.delete = True
+    ch.y_axis.majorGridlines = None
+    ch.width, ch.height = 18, 13.5          # cm (원본 크기와 비슷하게)
+    ws.add_chart(ch, "S18")
 
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-c1, c2 = st.columns(2)
-c1.download_button(
-    "⬇️ 엑셀 다운로드",
-    build_excel(log, basis),
-    file_name=f"{NAME}_종가_평균_{last['date']}.xlsx",
+st.download_button(
+    "⬇️ 엑셀 다운로드 (기준시가 산정)",
+    build_excel(log),
+    file_name=f"{NAME}_기준시가_산정_{last['date']}.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    width="stretch",
+    type="primary",
 )
-c2.download_button(
-    "⬇️ 기록 CSV 다운로드",
-    view.to_csv(index=False).encode("utf-8-sig"),
-    file_name=f"{NAME}_종가기록.csv",
-    mime="text/csv",
-    width="stretch",
-)
+
+tab_basis, tab_daily = st.tabs(["📌 기준시가 산정", "📋 일별 데이터"])
+
+# ═════════════ 탭 1. 기준시가 산정 ═════════════
+with tab_basis:
+    st.subheader(f"기준시가 산정 ({t0['date']} 기준)")
+    c = st.columns(4)
+    c[0].metric("최근 일 종가 (1일)", won(t0["close"]),
+                f"{t0['close'] - t1['close']:+,.0f}원 ({t0['chg_pct']:+.1%})")
+    c[0].caption(f"시가총액 {eok(t0['mcap'])}")
+    c[1].metric("최근 일주일 평균 (5일)", won(t0["vwap5"], 1))
+    c[1].caption(f"거래량 가중평균 · 시가총액 {eok(t0['vwap5'] * SHARES / 1e8)}")
+    c[2].metric("최근 일개월 평균 (22일)", won(t0["vwap22"], 1))
+    c[2].caption(f"거래량 가중평균 · 시가총액 {eok(t0['vwap22'] * SHARES / 1e8)}")
+    c[3].metric("기준시가 (세 값의 평균)", won(t0["basis"], 1),
+                None if pd.isna(t1["basis"]) else f"{t0['basis_chg']:+,.1f}원 ({t0['basis_chg_pct']:+.1%})")
+    c[3].caption(f"시가총액 {eok(t0['basis_mcap'])}")
+
+    st.markdown("##### 주요 지표")
+    c = st.columns(4)
+    c[0].metric("KRX 종가 (시가총액)", eok(t0["mcap"]),
+                None if pd.isna(t0["mcap_chg"]) else f"증감 {t0['mcap_chg']:+,.1f}억원 ({t0['mcap_chg_pct']:+.1%})")
+    c[1].metric("기준시가 시총", eok(t0["basis_mcap"]),
+                None if pd.isna(t0["basis_chg"]) else
+                f"증감 {t0['basis_mcap'] - t1['basis_mcap']:+,.1f}억원 ({t0['basis_chg_pct']:+.1%})")
+    c[2].metric(f"PBR ({last_q['분기']} BPS 기준)", f"{t0['pbr']:.2f}배")
+    c[2].caption(f"BPS {last_q['BPS']:,.1f}원 = 자본총계 {last_q['자본총계'] / 1e8:,.0f}억원 ÷ 발행주식수")
+    c[3].metric(f"3차 CB 주당 전환가액 ({CB_PRICE:,}원) 대비", f"{t0['cb_diff_pct']:+.1%}",
+                f"{t0['close'] - CB_PRICE:+,.0f}원 (현재가 − 전환가)", delta_color="off")
+
+    st.markdown("##### KRX 종가 · 종가")
+    kc = bd.sort_values("date")[["date", "mcap", "close"]].rename(
+        columns={"mcap": "KRX 종가(시총, 억원)", "close": "종가(원)"})
+    kl = kc.melt(id_vars="date", var_name="항목", value_name="값")
+    st.altair_chart(
+        alt.Chart(kl).mark_line(strokeWidth=2).encode(
+            x=alt.X("date:T", title=None),
+            y=alt.Y("값:Q", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False, domain=False)),
+            color=alt.Color("항목:N", title=None, legend=alt.Legend(orient="top"),
+                            scale=alt.Scale(domain=["KRX 종가(시총, 억원)", "종가(원)"], range=["#4472C4", "#ED7D31"])),
+            tooltip=[alt.Tooltip("date:T", title="일자"), "항목:N", alt.Tooltip("값:Q", format=",.0f")],
+        ).properties(height=340),
+        width="stretch",
+    )
+
+# ═════════════ 탭 2. 일별 데이터 ═════════════
+with tab_daily:
+    table = bd.rename(columns={
+        "date": "일자", "close": "종가", "chg_pct": "등락률", "volume": "거래량",
+        "mcap": "KRX 종가(억원)", "mcap_chg": "증감", "mcap_chg_pct": "증감률",
+        "basis_mcap": "기준시가 시총(억원)", "basis": "기준시가", "basis_chg": "기준시가 증감",
+        "basis_chg_pct": "기준시가 증감률", "pbr": "PBR", "cb_diff_pct": "3차 CB 전환가액 대비",
+        "check": "검산", "trade_value": "거래대금(억원)",
+    })[["일자", "종가", "등락률", "거래량", "KRX 종가(억원)", "증감", "증감률",
+        "기준시가 시총(억원)", "기준시가", "기준시가 증감", "기준시가 증감률", "PBR",
+        "3차 CB 전환가액 대비", "검산", "거래대금(억원)"]]
+    table.insert(0, "No.", range(1, len(table) + 1))
+    table["검산"] = table["검산"].map({True: "TRUE", False: "FALSE"})
+    st.dataframe(
+        table.style.format({
+            "종가": "{:,.0f}", "등락률": "{:+.1%}", "거래량": "{:,.0f}", "KRX 종가(억원)": "{:,.0f}",
+            "증감": "{:+,.1f}", "증감률": "{:+.1%}", "기준시가 시총(억원)": "{:,.0f}", "기준시가": "{:,.1f}",
+            "기준시가 증감": "{:+,.1f}", "기준시가 증감률": "{:+.1%}", "PBR": "{:.2f}",
+            "3차 CB 전환가액 대비": "{:+.1%}", "거래대금(억원)": "{:,.1f}",
+        }, na_rep="-"),
+        hide_index=True, width="stretch", height=700,
+    )
+    st.caption("증감은 그날 일어난 변화(전일 대비)를 그날 행에 표시합니다. "
+               f"PBR은 {last_q['분기']} 분기말({last_q['분기말']}) 이후는 {last_q['분기']} BPS, "
+               f"그 이전은 {prev_q['분기']} BPS(발행주식수 기준)로 계산합니다. "
+               "기준시가는 22거래일 데이터가 있는 날부터 계산됩니다.")
+    view = log.sort_values("date", ascending=False).rename(
+        columns={"date": "날짜", "close": "종가", "volume": "거래량", "recorded_at": "기록 시각"}
+    )[["날짜", "종가", "거래량", "기록 시각"]]
+    st.download_button(
+        "⬇️ 기록 CSV 다운로드",
+        view.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"{NAME}_종가기록.csv",
+        mime="text/csv",
+    )

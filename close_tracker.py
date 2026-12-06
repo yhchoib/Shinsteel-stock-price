@@ -176,3 +176,56 @@ def moving_averages(log: pd.DataFrame) -> pd.DataFrame:
     for label, (n, _) in WINDOWS.items():
         df[f"{label} 평균"] = df["close"].rolling(n).mean()
     return df.rename(columns={"close": "종가"})
+
+
+# ── 기준시가 산정 (엑셀 '기준시가 산정' 시트와 같은 계산) ─────────────
+SHARES = 41_471_382        # 발행주식수
+EOK = 100_000_000          # 억원
+CB_PRICE = 1_968           # 3차 CB 주당 전환가액(원)
+# 자본총계 (분기보고서 공시값). 새 분기 공시가 나오면 맨 아래에 한 줄 추가.
+#   (분기 라벨, 자본총계(원), 분기말일)
+EQUITY_BY_QUARTER = [
+    ("26.2Q", 85_571_746_693, "2026-06-30"),
+    ("26.3Q", 74_555_807_958, "2026-09-30"),
+]
+
+
+def bps_info():
+    """엑셀 I8·I9와 같은 BPS: ROUNDDOWN(자본총계 ÷ 발행주식수, 1). (직전 분기, 최근 분기)"""
+    import math
+    out = []
+    for label, equity, q_end in EQUITY_BY_QUARTER[-2:]:
+        bps = math.floor(equity / SHARES * 10) / 10
+        out.append({"분기": label, "자본총계": equity, "BPS": bps,
+                    "분기말": pd.Timestamp(q_end).date()})
+    return out
+
+
+def basis_daily(log: pd.DataFrame) -> pd.DataFrame:
+    """일자별 기준시가 산정표 (최신일이 위).
+
+    기준시가 = (그날 종가 + 최근 5거래일 거래량가중평균 + 최근 22거래일 거래량가중평균) ÷ 3
+    """
+    df = log.sort_values("date").reset_index(drop=True)[["date", "close", "volume"]].copy()
+    c = df["close"].astype("float64")
+    v = df["volume"].astype("float64")
+    cv = c * v
+    vwap5 = cv.rolling(5).sum() / v.rolling(5).sum()
+    vwap22 = cv.rolling(22).sum() / v.rolling(22).sum()
+    df["chg_pct"] = c.pct_change()
+    df["vwap5"], df["vwap22"] = vwap5, vwap22
+    df["basis"] = (c + vwap5 + vwap22) / 3
+    df["mcap"] = c * SHARES / EOK
+    df["mcap_chg"] = df["mcap"].diff()
+    df["mcap_chg_pct"] = df["mcap_chg"] / df["mcap"].shift()
+    df["basis_mcap"] = df["basis"] * SHARES / EOK
+    df["basis_chg"] = df["basis"].diff()
+    df["basis_chg_pct"] = df["basis_chg"] / df["basis"].shift()
+    (prev_q, last_q) = bps_info()
+    df["bps"] = [last_q["BPS"] if d > last_q["분기말"] else prev_q["BPS"] for d in df["date"]]
+    df["pbr"] = c / df["bps"]
+    df["cb_diff_pct"] = (c - CB_PRICE) / CB_PRICE
+    # 엑셀 P열 검산: 전환가 × (1 + 대비율) = 종가 → TRUE
+    df["check"] = [abs(CB_PRICE * (1 + p) - x) < 1e-6 for p, x in zip(df["cb_diff_pct"], c)]
+    df["trade_value"] = v * c / EOK
+    return df.sort_values("date", ascending=False).reset_index(drop=True)
