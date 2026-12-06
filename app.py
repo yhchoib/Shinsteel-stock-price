@@ -19,7 +19,9 @@ st.title(f"📈 {NAME} ({TICKER}) 종가 기록 · 기간별 평균")
 def auto_update(day_key: str):
     """앱을 열면 하루 한 번 자동으로 기록을 갱신 (day_key가 바뀌면 다시 실행)."""
     log, new_rows = update_log()
-    return len(new_rows)
+    if new_rows.empty:
+        return 0, None, None
+    return len(new_rows), str(new_rows["date"].min()), str(new_rows["date"].max())
 
 
 # ── 사이드바 ──────────────────────────────────────────
@@ -37,9 +39,11 @@ with st.sidebar:
 
 # ── 기록 갱신 ─────────────────────────────────────────
 try:
-    added = auto_update(str(today_kst()))
-    if added:
-        st.success(f"새 종가 {added}건을 기록했습니다.")
+    added, d_from, d_to = auto_update(str(today_kst()))
+    if added == 1:
+        st.success(f"{d_to} 종가를 기록에 추가했습니다.")
+    elif added:
+        st.success(f"기록에 없던 종가 {added}건을 추가했습니다 ({d_from} ~ {d_to}).")
 except Exception as e:  # 네트워크 오류 등
     st.warning(f"종가를 가져오지 못했습니다. 저장된 기록만 보여드릴게요. ({e})")
 
@@ -164,7 +168,7 @@ def build_excel(log, basis: str) -> bytes:
 
 c1, c2 = st.columns(2)
 c1.download_button(
-    "⬇️ 엑셀 다운로드 (일별 종가 + 평균 수식)",
+    "⬇️ 엑셀 다운로드",
     build_excel(log, basis),
     file_name=f"{NAME}_종가_평균_{last['date']}.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
