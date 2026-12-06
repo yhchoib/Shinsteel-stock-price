@@ -11,8 +11,8 @@ from close_tracker import (
     DATA_FILE, NAME, TICKER, compute_averages, load_log, moving_averages, today_kst, update_log,
 )
 
-st.set_page_config(page_title=f"{NAME} 종가 트래커", page_icon="📈", layout="wide")
-st.title(f"📈 {NAME} ({TICKER}) 종가 기록 · 기간별 평균")
+st.set_page_config(page_title=f"{NAME} 주가 분석", page_icon="📈", layout="wide")
+st.title(f"📈 {NAME} ({TICKER})")
 
 
 @st.cache_data(ttl=60 * 60, show_spinner="종가를 가져오는 중...")
