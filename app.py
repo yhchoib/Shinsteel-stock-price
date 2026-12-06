@@ -39,6 +39,9 @@ with st.sidebar:
 
 # ── 기록 갱신 ─────────────────────────────────────────
 try:
+    # 거래량이 빈 기록이 있으면 저장된 결과를 쓰지 않고 바로 다시 받아와 채움
+    if load_log()["volume"].isna().any():
+        auto_update.clear()
     added, d_from, d_to = auto_update(str(today_kst()))
     if added == 1:
         st.success(f"{d_to} 종가를 기록에 추가했습니다.")

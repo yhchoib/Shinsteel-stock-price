@@ -153,7 +153,7 @@ def compute_averages(log: pd.DataFrame, basis: str = "거래일") -> pd.DataFram
             "기간": label,
             "평균 종가": round(window["close"].mean(), 1),
             "거래량 가중평균": _vwap(window),
-            "평균 거래량": round(window["volume"].astype("Float64").mean(), 0),
+            "평균 거래량": round(float(window["volume"].astype("float64").mean()), 0),
             "포함 거래일": len(window),
             "시작일": window["date"].iloc[0],
             "종료일": window["date"].iloc[-1],
