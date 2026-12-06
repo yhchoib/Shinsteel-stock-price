@@ -11,7 +11,7 @@ from close_tracker import (
     DATA_FILE, NAME, TICKER, compute_averages, load_log, moving_averages, today_kst, update_log,
 )
 
-st.set_page_config(page_title=f"{NAME} 주가 분석", page_icon="📈", layout="wide")
+st.set_page_config(page_title=f"{NAME} ({TICKER})", page_icon="📈", layout="wide")
 st.title(f"📈 {NAME} ({TICKER})")
 
 
