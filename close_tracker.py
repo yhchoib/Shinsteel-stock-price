@@ -280,18 +280,101 @@ EQUITY_BY_QUARTER = [
 ]
 
 
-def bps_info():
+# ── 자본총계 자동 업데이트 (OpenDART, 연결재무제표) ─────────────────
+DART_BASE = "https://opendart.fss.or.kr/api"
+# 보고서 코드 → (분기 번호, 분기말 월-일)
+DART_REPORTS = {"11013": (1, "03-31"), "11012": (2, "06-30"), "11014": (3, "09-30"), "11011": (4, "12-31")}
+
+
+def get_dart_key() -> str | None:
+    """OpenDART 인증키: 환경변수 DART_API_KEY 또는 Streamlit Secrets."""
+    import os
+    key = os.environ.get("DART_API_KEY")
+    if key:
+        return key.strip()
+    try:
+        import streamlit as st
+        key = st.secrets.get("DART_API_KEY")
+        return key.strip() if key else None
+    except Exception:
+        return None
+
+
+def dart_corp_code(key: str, stock_code: str = TICKER) -> str:
+    """종목코드(162300) → DART 고유번호(corp_code). 전체 목록(zip)에서 찾는다."""
+    import io as _io
+    import xml.etree.ElementTree as ET
+    import zipfile
+    r = requests.get(f"{DART_BASE}/corpCode.xml", params={"crtfc_key": key}, timeout=30)
+    r.raise_for_status()
+    try:
+        z = zipfile.ZipFile(_io.BytesIO(r.content))
+    except zipfile.BadZipFile:
+        raise RuntimeError(f"DART 응답 오류: {r.text[:120]}")
+    root = ET.fromstring(z.read(z.namelist()[0]))
+    for item in root.iter("list"):
+        if (item.findtext("stock_code") or "").strip() == stock_code:
+            return item.findtext("corp_code").strip()
+    raise RuntimeError(f"DART에서 종목코드 {stock_code}를 찾지 못했습니다.")
+
+
+def fetch_equity_from_dart(key: str, today: date | None = None, years_back: int = 1):
+    """최근 공시된 분기·반기·사업보고서의 연결 자본총계 목록 [(라벨, 자본총계, 분기말), ...] (오래된 순)."""
+    today = today or today_kst()
+    corp = dart_corp_code(key)
+    found = []
+    for year in range(today.year - years_back, today.year + 1):
+        for code, (q, mmdd) in DART_REPORTS.items():
+            q_end = f"{year}-{mmdd}"
+            if pd.Timestamp(q_end).date() >= today:
+                continue
+            r = requests.get(f"{DART_BASE}/fnlttSinglAcnt.json", timeout=15, params={
+                "crtfc_key": key, "corp_code": corp, "bsns_year": str(year), "reprt_code": code})
+            data = r.json()
+            if data.get("status") == "013":          # 해당 보고서 아직 없음
+                continue
+            if data.get("status") != "000":
+                raise RuntimeError(f"DART {data.get('status')}: {data.get('message')}")
+            for row in data.get("list", []):
+                if row.get("fs_div") == "CFS" and row.get("account_nm", "").replace(" ", "") == "자본총계":
+                    amt = str(row.get("thstrm_amount", "")).replace(",", "").strip()
+                    if amt.lstrip("-").isdigit():
+                        found.append((f"{year % 100}.{q}Q", int(amt), q_end))
+                    break
+    found.sort(key=lambda x: x[2])
+    return found
+
+
+def load_equity(today: date | None = None):
+    """BPS 계산에 쓸 분기별 자본총계. DART 키가 있으면 자동으로 최신 공시값, 없거나 실패하면 코드에 적힌 값.
+
+    반환: (분기 목록, 출처 설명)
+    """
+    key = get_dart_key()
+    if key:
+        try:
+            dart = fetch_equity_from_dart(key, today)
+            if len(dart) >= 2:
+                merged = {q_end: (label, eq, q_end) for label, eq, q_end in EQUITY_BY_QUARTER}
+                merged.update({q_end: (label, eq, q_end) for label, eq, q_end in dart})
+                return [merged[k] for k in sorted(merged)], f"OpenDART 연결재무제표 (최신 {dart[-1][0]})"
+        except Exception as e:
+            return EQUITY_BY_QUARTER, f"코드에 입력된 값 (DART 연결 실패: {e})"
+    return EQUITY_BY_QUARTER, "코드에 입력된 값 (DART 인증키 미설정)"
+
+
+def bps_info(equity=None):
     """엑셀 I8·I9와 같은 BPS: ROUNDDOWN(자본총계 ÷ 발행주식수, 1). (직전 분기, 최근 분기)"""
     import math
     out = []
-    for label, equity, q_end in EQUITY_BY_QUARTER[-2:]:
-        bps = math.floor(equity / SHARES * 10) / 10
-        out.append({"분기": label, "자본총계": equity, "BPS": bps,
+    for label, equity_amt, q_end in (equity or EQUITY_BY_QUARTER)[-2:]:
+        bps = math.floor(equity_amt / SHARES * 10) / 10
+        out.append({"분기": label, "자본총계": equity_amt, "BPS": bps,
                     "분기말": pd.Timestamp(q_end).date()})
     return out
 
 
-def basis_daily(log: pd.DataFrame) -> pd.DataFrame:
+def basis_daily(log: pd.DataFrame, equity=None) -> pd.DataFrame:
     """일자별 기준시가 산정표 (최신일이 위).
 
     기준시가 = (그날 종가 + 최근 5거래일 거래량가중평균 + 최근 22거래일 거래량가중평균) ÷ 3
@@ -311,7 +394,7 @@ def basis_daily(log: pd.DataFrame) -> pd.DataFrame:
     df["basis_mcap"] = df["basis"] * SHARES / EOK
     df["basis_chg"] = df["basis"].diff()
     df["basis_chg_pct"] = df["basis_chg"] / df["basis"].shift()
-    (prev_q, last_q) = bps_info()
+    (prev_q, last_q) = bps_info(equity)
     df["bps"] = [last_q["BPS"] if d > last_q["분기말"] else prev_q["BPS"] for d in df["date"]]
     df["pbr"] = c / df["bps"]
     df["cb_diff_pct"] = (c - CB_PRICE) / CB_PRICE

@@ -10,8 +10,8 @@ import pandas as pd
 import streamlit as st
 
 from close_tracker import (
-    CB_PRICE, DATA_FILE, EQUITY_BY_QUARTER, NAME, SHARES, TICKER,
-    basis_daily, bps_info, get_krx_key, load_log, today_kst, update_log,
+    CB_PRICE, DATA_FILE, NAME, SHARES, TICKER,
+    basis_daily, bps_info, get_krx_key, load_equity, load_log, today_kst, update_log,
 )
 
 st.set_page_config(page_title=f"{NAME} ({TICKER})", page_icon="📈", layout="wide")
@@ -59,10 +59,18 @@ if log.empty:
 
 last = log.iloc[-1]
 prev = log.iloc[-2] if len(log) > 1 else last
-bd = basis_daily(log)            # 일자별 기준시가 산정표 (최신일이 위)
+@st.cache_data(ttl=6 * 60 * 60, show_spinner="자본총계 공시를 확인하는 중...")
+def cached_equity(day_key: str):
+    return load_equity()
+
+
+equity, equity_src = cached_equity(str(today_kst()))
+with st.sidebar:
+    st.caption(f"자본총계 출처: {equity_src}")
+bd = basis_daily(log, equity)    # 일자별 기준시가 산정표 (최신일이 위)
 t0 = bd.iloc[0]
 t1 = bd.iloc[1] if len(bd) > 1 else t0
-prev_q, last_q = bps_info()
+prev_q, last_q = bps_info(equity)
 
 
 def won(x, digits=0):
@@ -93,7 +101,7 @@ def build_excel(log, basis: str = "") -> bytes:
     first, last = 12, 12 + n - 1
 
     # 자본총계: 직전 분기(J8) · 최근 분기(J9)
-    (q_prev, eq_prev, _), (q_last, eq_last, q_last_end) = EQUITY_BY_QUARTER[-2:]
+    (q_prev, eq_prev, _), (q_last, eq_last, q_last_end) = equity[-2:]
     ws["J8"], ws["K8"], ws["J9"], ws["K9"] = eq_prev, q_prev, eq_last, q_last
     q_last_end = pd.Timestamp(q_last_end).date()
 
